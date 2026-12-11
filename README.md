@@ -1,0 +1,2 @@
+# CiteVault — Hybrid RAG Document & Policy Assistant
+Production-grade Retrieval-Augmented Generation (RAG) system featuring recursive chunking, dense + BM25 hybrid search, cross-encoder reranking, and page-level citations.
