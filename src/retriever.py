@@ -1,6 +1,5 @@
 import os
 import re
-from pathlib import Path
 
 os.environ["ANONYMIZED_TELEMETRY"] = "False"
 
@@ -8,7 +7,6 @@ import chromadb
 from chromadb.config import Settings
 import ollama
 from rank_bm25 import BM25Okapi
-from src.ingestion import ingest_pdf
 
 
 def tokenize(text: str) -> list[str]:
@@ -24,12 +22,13 @@ class HybridRetriever:
         embed_model: str = "nomic-embed-text",
     ):
         self.embed_model = embed_model
+        self.collection_name = collection_name
         self.client = chromadb.PersistentClient(
             path=persist_dir,
             settings=Settings(anonymized_telemetry=False),
         )
         self.collection = self.client.get_or_create_collection(
-            name=collection_name,
+            name=self.collection_name,
             metadata={"hnsw:space": "cosine"},
         )
         self.chunks: list[dict] = []
@@ -68,9 +67,32 @@ class HybridRetriever:
         return len(existing["ids"]) > 0
 
     def delete_source(self, source_name: str) -> None:
-        """Remove all chunks belonging to a specific PDF and rebuild BM25."""
-        self.collection.delete(where={"source": source_name})
+        """Remove all chunks for a PDF safely without triggering Windows HNSW crashes."""
+        existing = self.collection.get(where={"source": source_name}, include=[])
+        chunk_ids = existing.get("ids") or []
+        if not chunk_ids:
+            return
+
+        total_count = self.collection.count()
+        if len(chunk_ids) >= total_count:
+            self.client.delete_collection(name=self.collection_name)
+            self.collection = self.client.get_or_create_collection(
+                name=self.collection_name,
+                metadata={"hnsw:space": "cosine"},
+            )
+        else:
+            self.collection.delete(ids=chunk_ids)
+
         self._rebuild_bm25_from_chroma()
+
+    def list_sources(self) -> list[dict]:
+        """Return unique indexed PDF filenames along with their chunk counts."""
+        existing = self.collection.get(include=["metadatas"])
+        counts: dict[str, int] = {}
+        for meta in existing.get("metadatas") or []:
+            src = meta.get("source", "Unknown")
+            counts[src] = counts.get(src, 0) + 1
+        return [{"source": k, "chunks": v} for k, v in sorted(counts.items())]
 
     def index_chunks(self, chunks: list[dict], batch_size: int = 32) -> int:
         """Embed and upsert document chunks into ChromaDB, then refresh BM25."""
@@ -141,9 +163,9 @@ class HybridRetriever:
             })
         return hits
 
-    def search(self, query: str, top_k: int = 8, rrf_k: int = 60) -> list[dict]:
+    def search(self, query: str, top_k: int = 30, rrf_k: int = 60) -> list[dict]:
         """Fuse dense vector and BM25 rankings using Reciprocal Rank Fusion."""
-        candidate_pool = max(top_k * 2, 10)
+        candidate_pool = max(top_k * 2, 20)
         vector_hits = self._vector_search(query, top_k=candidate_pool)
         bm25_hits = self._bm25_search(query, top_k=candidate_pool)
 
@@ -176,33 +198,3 @@ class HybridRetriever:
 
         ranked = sorted(fused.values(), key=lambda x: x["rrf_score"], reverse=True)
         return ranked[:top_k]
-
-
-if __name__ == "__main__":
-    print("Starting CiteVault Hybrid Retriever...")
-    sample_files = list(Path("data").glob("*.pdf"))
-    if not sample_files:
-        print("Place at least one PDF inside 'data/' and run again.")
-    else:
-        pdf_path = sample_files[0]
-        retriever = HybridRetriever()
-
-        if retriever.has_source(pdf_path.name):
-            print(f"'{pdf_path.name}' is already indexed ({retriever.collection.count()} chunks in ChromaDB).")
-        else:
-            print(f"Chunking '{pdf_path.name}'...")
-            chunks = ingest_pdf(str(pdf_path))
-            print(f"Generated {len(chunks)} chunks. Embedding into ChromaDB + BM25...")
-            indexed_count = retriever.index_chunks(chunks)
-            print(f"Indexed {indexed_count} chunks from '{pdf_path.name}' into ChromaDB + BM25.")
-
-        sample_query = input("\nEnter a test search query from your PDF: ").strip()
-        if sample_query:
-            results = retriever.search(sample_query, top_k=3)
-            for idx, res in enumerate(results, start=1):
-                print(
-                    f"\n[{idx}] RRF: {res['rrf_score']:.4f} | "
-                    f"Vector Rank: {res['vector_rank']} | BM25 Rank: {res['bm25_rank']} | "
-                    f"Source: {res['metadata']['source']} (p.{res['metadata']['page']})"
-                )
-                print(res["text"][:300] + "...")

@@ -9,7 +9,7 @@ class CiteVaultEngine:
         retriever: HybridRetriever | None = None,
         reranker_model: str = "ms-marco-MiniLM-L-12-v2",
         llm_model: str = "gemma3:1b",
-        min_rerank_score: float = 0.005,
+        min_rerank_score: float = -8.5,
     ):
         self.retriever = retriever or HybridRetriever()
         self.reranker = Ranker(model_name=reranker_model, cache_dir=".model_cache")
@@ -17,15 +17,15 @@ class CiteVaultEngine:
         self.min_rerank_score = min_rerank_score
 
     def rerank(self, query: str, candidates: list[dict], top_n: int = 4) -> list[dict]:
-        """Score (query, chunk) pairs jointly via ONNX cross-encoder and keep top_n."""
+        """Score lowercase (query, chunk) pairs via ONNX cross-encoder for case-insensitive ranking."""
         if not candidates:
             return []
 
         passages = [
-            {"id": idx, "text": item["text"], "meta": item}
+            {"id": idx, "text": item["text"].lower(), "meta": item}
             for idx, item in enumerate(candidates)
         ]
-        rerank_request = RerankRequest(query=query, passages=passages)
+        rerank_request = RerankRequest(query=query.lower(), passages=passages)
         results = self.reranker.rerank(rerank_request)
 
         ranked = []
@@ -33,21 +33,29 @@ class CiteVaultEngine:
             score = float(res["score"])
             if score >= self.min_rerank_score:
                 chunk = res["meta"]
-                chunk["rerank_score"] = score
+                chunk["rerank_score"] = round(score, 4)
                 ranked.append(chunk)
 
         return ranked[:top_n]
 
     def generate_answer(
-        self, query: str, top_k_retrieve: int = 8, top_n_rerank: int = 4
+        self, query: str, top_k_retrieve: int = 30, top_n_rerank: int = 4
     ) -> dict:
-        """Retrieve, rerank, and generate a strictly grounded answer with page citations."""
-        candidates = self.retriever.search(query, top_k=top_k_retrieve)
-        top_chunks = self.rerank(query, candidates, top_n=top_n_rerank)
+        """Retrieve, rerank, and generate a grounded answer with page citations."""
+        clean_q = query.strip().lower().rstrip("!?.,")
+        if clean_q in {"hi", "hey", "hello", "hii", "yo", "good morning", "good evening"}:
+            return {
+                "answer": "Hello! Ask me any question about your indexed PDF documents and I will answer with page-level citations.",
+                "citations": [],
+            }
+
+        normalized_query = query.strip()
+        candidates = self.retriever.search(normalized_query, top_k=top_k_retrieve)
+        top_chunks = self.rerank(normalized_query, candidates, top_n=top_n_rerank)
 
         if not top_chunks:
             return {
-                "answer": "I could not find relevant information in the indexed documents to answer that question.",
+                "answer": "Not mentioned in the uploaded document.",
                 "citations": [],
             }
 
@@ -62,48 +70,30 @@ class CiteVaultEngine:
                 "ref": idx,
                 "source": source,
                 "page": page,
-                "rerank_score": round(chunk["rerank_score"], 4),
+                "rerank_score": chunk["rerank_score"],
                 "snippet": chunk["text"][:220] + "...",
             })
 
         context_text = "\n\n---\n\n".join(context_blocks)
         prompt = (
-            "You are CiteVault, a helpful and accurate document assistant.\n"
-            "Summarize or answer the user's query using ONLY the numbered context excerpts below.\n"
+            "Answer the question strictly using ONLY the facts explicitly written in the Excerpts below.\n"
             "Rules:\n"
-            "1. Every factual statement must come directly from the context excerpts.\n"
-            "2. Add inline citations like [1] or [2] at the end of sentences to show which excerpt supports the fact.\n"
-            "3. If the user enters a topic or keyword (like 'neural network'), explain what the context says about it.\n"
-            "4. Only say 'I do not have enough information in the provided documents' if the context is completely unrelated to the query.\n\n"
-            f"Context Excerpts:\n{context_text}\n\n"
-            f"User Query: {query}\n\n"
+            "1. Read all Excerpts carefully before answering.\n"
+            "2. NEVER guess, invent, or add names, institutions, dates, or facts that are not written in the Excerpts.\n"
+            "3. Cite the supporting excerpt number (e.g., [1]) at the end of your sentence.\n"
+            "4. Only if the answer is completely absent from all Excerpts, reply: 'Not mentioned in the uploaded document.'\n\n"
+            f"Excerpts:\n{context_text}\n\n"
+            f"Question: {normalized_query}\n\n"
             "Answer:"
         )
 
         response = ollama.chat(
             model=self.llm_model,
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0.1},
+            options={"temperature": 0.0},
         )
 
         return {
             "answer": response["message"]["content"].strip(),
             "citations": citations,
         }
-
-
-if __name__ == "__main__":
-    print("Loading CiteVault Reranker & Engine...")
-    engine = CiteVaultEngine()
-    question = input("\nAsk CiteVault a question about your indexed PDF: ").strip()
-    if question:
-        result = engine.generate_answer(question)
-        print("\n=== Answer ===")
-        print(result["answer"])
-        print("\n=== Verified Citations ===")
-        for c in result["citations"]:
-            print(
-                f"[{c['ref']}] {c['source']} - Page {c['page']} "
-                f"(Rerank Score: {c['rerank_score']})"
-            )
-            

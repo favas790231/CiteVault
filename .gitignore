@@ -5,3 +5,4 @@ __pycache__/
 *.py[cod]
 chroma_db/
 data/*.pdf
+.model_cache/
