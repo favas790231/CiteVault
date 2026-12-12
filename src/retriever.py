@@ -1,6 +1,11 @@
+import os
 import re
 from pathlib import Path
+
+os.environ["ANONYMIZED_TELEMETRY"] = "False"
+
 import chromadb
+from chromadb.config import Settings
 import ollama
 from rank_bm25 import BM25Okapi
 from src.ingestion import ingest_pdf
@@ -19,10 +24,13 @@ class HybridRetriever:
         embed_model: str = "nomic-embed-text",
     ):
         self.embed_model = embed_model
-        self.client = chromadb.PersistentClient(path=persist_dir)
+        self.client = chromadb.PersistentClient(
+            path=persist_dir,
+            settings=Settings(anonymized_telemetry=False),
+        )
         self.collection = self.client.get_or_create_collection(
             name=collection_name,
-            configuration={"hnsw": {"space": "cosine"}},
+            metadata={"hnsw:space": "cosine"},
         )
         self.chunks: list[dict] = []
         self.bm25: BM25Okapi | None = None
@@ -53,6 +61,16 @@ class HybridRetriever:
         ]
         tokenized_corpus = [tokenize(c["text"]) for c in self.chunks]
         self.bm25 = BM25Okapi(tokenized_corpus)
+
+    def has_source(self, source_name: str) -> bool:
+        """Check whether a PDF filename is already indexed in ChromaDB."""
+        existing = self.collection.get(where={"source": source_name}, limit=1)
+        return len(existing["ids"]) > 0
+
+    def delete_source(self, source_name: str) -> None:
+        """Remove all chunks belonging to a specific PDF and rebuild BM25."""
+        self.collection.delete(where={"source": source_name})
+        self._rebuild_bm25_from_chroma()
 
     def index_chunks(self, chunks: list[dict], batch_size: int = 32) -> int:
         """Embed and upsert document chunks into ChromaDB, then refresh BM25."""
@@ -161,17 +179,24 @@ class HybridRetriever:
 
 
 if __name__ == "__main__":
+    print("Starting CiteVault Hybrid Retriever...")
     sample_files = list(Path("data").glob("*.pdf"))
     if not sample_files:
         print("Place at least one PDF inside 'data/' and run again.")
     else:
-        pdf_file = str(sample_files[0])
-        chunks = ingest_pdf(pdf_file)
+        pdf_path = sample_files[0]
         retriever = HybridRetriever()
-        indexed_count = retriever.index_chunks(chunks)
-        print(f"Indexed {indexed_count} chunks from '{sample_files[0].name}' into ChromaDB + BM25.\n")
 
-        sample_query = input("Enter a test search query from your PDF: ").strip()
+        if retriever.has_source(pdf_path.name):
+            print(f"'{pdf_path.name}' is already indexed ({retriever.collection.count()} chunks in ChromaDB).")
+        else:
+            print(f"Chunking '{pdf_path.name}'...")
+            chunks = ingest_pdf(str(pdf_path))
+            print(f"Generated {len(chunks)} chunks. Embedding into ChromaDB + BM25...")
+            indexed_count = retriever.index_chunks(chunks)
+            print(f"Indexed {indexed_count} chunks from '{pdf_path.name}' into ChromaDB + BM25.")
+
+        sample_query = input("\nEnter a test search query from your PDF: ").strip()
         if sample_query:
             results = retriever.search(sample_query, top_k=3)
             for idx, res in enumerate(results, start=1):
